@@ -1,0 +1,24 @@
+# Local secrets & environment variables
+.env
+.env.*
+
+# Database backups & dumps
+*.dump
+*.bak
+*.backup
+*.sql.gz
+
+# Private uploaded QC / manufacturing documents
+pcb_management_private/
+
+# Logs & temporary files
+*.log
+tmp/
+scratch/
+*.tmp
+
+# OS & IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,28 @@
+# Version control & IDE metadata
+.git
+.github
+.gitignore
+.vscode
+.idea
+
+# Local secrets & environment files
+.env
+.env.*
+
+# Database backups & local dumps
+*.dump
+*.bak
+*.backup
+pcb_management_private/
+
+# Logs & temporary files
+*.log
+tmp/
+scratch/
+*.tmp
+
+# Documentation / local notes not needed inside the container
+PROJECT_STATUS.md
+RENDER_DEPLOY.md
+Dockerfile
+.dockerignore

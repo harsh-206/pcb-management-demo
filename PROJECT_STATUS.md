@@ -1,5 +1,156 @@
 # PCB Manufacturing Management System Status
 
+## Render Docker Deployment Preparation - 2026-12-29
+
+### Created files
+- `Dockerfile` — production `php:8.4-apache` image with `pdo`, `pdo_pgsql`, `pgsql`, `zip`, `mbstring` (`fileinfo`, `simplexml`, `json` built in), Apache `mod_rewrite` + `mod_headers`, `DocumentRoot /var/www/html`, `AllowOverride All`, production `php.ini` (`upload_max_filesize=12M`, `post_max_size=16M`, `expose_php=Off`, `display_errors=Off`, `log_errors=On`), `www-data` ownership/permissions, and `PORT=10000`.
+- `docker/entrypoint.sh` — binds Apache dynamically to Render's `$PORT` and ensures `PRIVATE_STORAGE_PATH` (`/var/data/pcb_management_private`) exists with `www-data:www-data` ownership and `0700` permissions.
+- `.dockerignore` — excludes `.git`, `.github`, `.env`, `.env.*`, `*.dump`, `*.bak`, `*.backup`, `pcb_management_private/`, `*.log`, `tmp/`, `scratch/`, and local docs.
+- `RENDER_DEPLOY.md` — deployment guide covering Render Web Service setup, persistent disk mount (`/var/data`), required env vars (`DATABASE_URL` or `DB_*`, `DB_SSLMODE=require`, `APP_BASE=""`, `APP_TIMEZONE`, `PRIVATE_STORAGE_PATH=/var/data/pcb_management_private`), local `.env` setup, backup restore, and post-deploy checks.
+- `.env` *(local untracked only, excluded by `.dockerignore`)* — preserves local XAMPP PostgreSQL connection without hardcoded credentials in PHP.
+
+### Updated configuration files
+- `config/database.php` — removed hardcoded credentials; reads `DATABASE_URL` or `DB_HOST`/`DB_PORT`/`DB_NAME`/`DB_USER`/`DB_PASSWORD`/`DB_SSLMODE` from environment (with optional local `.env` loader) and logs errors securely via `error_log()`.
+- `includes/bootstrap.php` — `APP_BASE` now reads `getenv('APP_BASE')` (defaults to `'/pcb_management'` when unset for local XAMPP; set `""` on Render root domain); trusts `X-Forwarded-Proto: https` for secure session cookies behind Render's TLS proxy.
+- `includes/documents.php` — `private_document_root()` reads `getenv('PRIVATE_STORAGE_PATH')` (outside public web root) and falls back to `dirname($documentRoot) . '/pcb_management_private'` on local XAMPP.
+
+### Verified test results
+- `php -l` passed with zero syntax errors on `config/database.php`, `includes/bootstrap.php`, and `includes/documents.php`.
+- Local `.env` connection verified (`users` count = `2`), `APP_BASE=/pcb_management`, `private_document_root()=C:\xampp\pcb_management_private`.
+- All 7 required PHP extensions verified loaded (`pdo`, `pdo_pgsql`, `pgsql`, `zip`, `mbstring`, `fileinfo`, `SimpleXML`).
+- Live XAMPP Apache `/pcb_management/login.php` returned `HTTP 200`.
+- **Limitation:** `docker` is not installed on this Windows host, so `docker build` / container run could not be executed locally. No database schema or business records were modified.
+
+## Obsolete Database Table & Backend Cleanup (Migration 022) - 2026-12-29
+
+### Backup
+- Pre-migration custom-format PostgreSQL backup created at `C:\xampp\pcb_management_before_022_cleanup.dump` (`388644` bytes, 855 TOC entries).
+
+### Migration applied
+- **`database/migrations/022_remove_obsolete_location_transfer_adjustment_tables.sql`** (recorded in `schema_migrations`, checksum prefix `593a6e4b3560f4f7`).
+- Dropped **8** foreign-key constraints referencing `storage_locations(id)` on nullable historical columns (columns themselves preserved untouched).
+- Dropped **8** empty (`0` rows), exclusively obsolete tables belonging to removed workflows (**66 → 58 public tables**):
+  1. `outward_allocation_locations`
+  2. `pcb_dispatch_item_locations`
+  3. `stock_location_balances`
+  4. `stock_adjustment_history`
+  5. `stock_adjustment_register`
+  6. `stock_transfer_history`
+  7. `stock_transfer_register`
+  8. `storage_locations`
+
+### Retained intentionally (58 tables)
+- All populated business tables, master tables, history/audit tables, BOM tables (including `bom_masters` and `bom_revision_history_lines`), FIFO/material issue/production tables, serial & component usage traceability tables, dispatch & return tables, QC tables (active `qc_reports` + legacy `qc_inspection*` historical records), rejected material/PCB tables, `units_of_measure` (legacy nullable FKs), `users`, `activity_logs`, `documents`, `document_library_entries`, and `schema_migrations`.
+
+### Active PHP references cleaned
+- `includes/bootstrap.php` (`component_available_quantity`, `finished_pcb_available_quantity` read directly from batch `available_quantity`)
+- `includes/production_stock.php` (`production_component_fifo_batches`)
+- `inventory/index.php`
+- `inventory/finished_pcbs.php`
+- `manufacturing/index.php` (`record_disposition`)
+- `manufacturing/material_issue.php`
+- `material_outward/index.php`
+- `reports/index.php` (removed obsolete `stock_transfer` and `stock_adjustment` reports; replaced `storage_locations` joins in `batch_lot_stock` and `stock_movements`)
+
+### Verified test results
+- `php -l` passed with zero syntax errors on all 8 modified PHP files.
+- Authenticated route check passed **16 / 16** (Dashboard, PCB/Component Inventory list & detail, Material Inward detail, PCB Inward, Material Outward detail, Dispatch detail, Production Order detail, Material Issue, Material Returns, QC Documents, Reports `batch_lot_stock` & `stock_movements`, Traceability Search).
+- Stock balances, FIFO, and traceability verified unchanged:
+  - `component_available_quantity(1) = 396`
+  - `finished_pcb_available_quantity(MODEL-A 1.0) = 2`
+  - `finished_pcb_available_quantity(MODEL-B 1.1) = 1`
+  - FIFO batch for component `1`: `id=44`, lot `500`, `available_quantity=396`
+  - Traceability search `2027`: `1` batch, `1` dispatch (`101`)
+- No existing business records or UI workflows were changed.
+
+## Simplified ~20-Table Database Redesign Proposal (Read-Only — Awaiting Approval) - 2026-12-29
+
+> **Status:** Proposal only. **Zero database changes executed.** No tables were deleted, merged, renamed, or migrated.
+
+### Summary
+- **Current database:** `66` public tables (many empty, duplicate, mixed, or repetitive `*_history` tables).
+- **Proposed target:** **`23` tables** (~65% reduction) while keeping unrelated modules strictly separated and preserving **100%** of existing records, FIFO balances, serials, BOMs, QC documents, permissions, and audit history.
+- **How 43 tables are safely reduced:**
+  - **12 repetitive history/revision tables** (`component_revisions`, `component_supplier_history`, `supplier_history`, `customer_history`, `pcb_model_history`, `pcb_version_history`, `bom_revision_history`, `inward_history`, `outward_history`, `material_issue_batch_history`, `production_order_history`, `device_serial_history`, `pcb_dispatch_history`, `rejected_material_history`) → consolidated into existing **`activity_logs`** (adding nullable `entity_type`, `entity_id`, `old_data JSONB`, `new_data JSONB` with index).
+  - **9 zero-row obsolete tables** (`storage_locations`, `stock_location_balances`, `outward_allocation_locations`, `pcb_dispatch_item_locations`, `stock_adjustment_register`, `stock_adjustment_history`, `stock_transfer_register`, `stock_transfer_history`, `bom_revision_history_lines`) → dropped after verified backup & code cleanup.
+  - **1 legacy table** (`units_of_measure`, 1 row) → dropped after preserving any historical unit label as plain text (all FKs already nullable since migration 020).
+  - **21 fragmented same-module tables** → consolidated into their owning module tables (e.g., `bom_masters` + `bom_revisions`, `bom_items` + `bom_import_lines`, `material_outward` + `material_issue_items`, `pcb_serial_numbers` + `device_serial_number_register`, `inward_item_details` split into `material_inward` and `pcb_inward`, `document_library_entries` → `documents`).
+- **Backup & rollback plan:** Full custom-format `pg_dump -Fc` backup → test restore on isolated database → single transactional versioned migration (`022_simplify_schema.sql`) → full E2E verification → keep old backup for instant rollback.
+
+## PostgreSQL Database Structure Audit (Read-Only — Awaiting Approval) - 2026-12-29
+
+> **Status:** Read-only audit completed. **No tables were deleted, renamed, merged, or modified.** Zero data or stock changes were made.
+
+### Summary of live database
+- **Total public tables:** **66** (user requested audit of 63; actual PostgreSQL `public` schema has 66 tables).
+- **Tables with data:** 50 tables contain rows; 16 tables have 0 rows.
+- **Tables mixing unrelated module data (4 active + 2 obsolete):**
+  1. `inward_item_details` (4 rows, 22 cols, 10 FKs) — mixes **Material Inward** (`component_inward_id`, `component_id`) and **PCB Inward** (`pcb_inward_id`, `pcb_version_id`).
+  2. `inward_history` (5 rows, 9 cols, 3 FKs) — mixes **Material Inward** (`inward_id`) and **PCB Inward** (`pcb_inward_id`).
+  3. `rejected_material_history` (1 row, 8 cols, 3 FKs) — mixes **Rejected Materials** (`rejected_material_id`) and **Rejected PCBs** (`rejected_pcb_id`).
+  4. `stock_location_balances` (0 rows) — mixes **Component Inventory** (`component_batch_id`) and **PCB Inventory** (`finished_pcb_batch_id`), and is tied to unused storage locations.
+  5. `stock_adjustment_register` (0 rows) / `stock_transfer_register` (0 rows) — legacy dual-target tables (component + finished PCB).
+- **Overlapping / legacy subsystems:**
+  - **Dual Serial Registers:** `pcb_serial_numbers` (5 rows — supplier & manufactured) vs. `device_serial_number_register` (3 rows — manufactured only, linked to `device_component_batch_usage`).
+  - **Dual QC Subsystems:** Active document QC (`qc_reports`, 1 row + `documents`) vs. legacy stage/template QC (`qc_inspection_stages`, `qc_test_templates`, `qc_inspections`, `qc_inspection_results`).
+- **Unused / obsolete / historical-only tables (0 rows unless noted):**
+  - Storage locations (unused in UI): `storage_locations`, `stock_location_balances`, `outward_allocation_locations`, `pcb_dispatch_item_locations`.
+  - Redirected inventory workflows: `stock_adjustment_register`, `stock_adjustment_history`, `stock_transfer_register`, `stock_transfer_history`.
+  - Legacy unit master: `units_of_measure` (1 row; columns nullable per migration 020).
+  - Trigger/internal BOM tables with 0 PHP references: `bom_masters` (10 rows), `bom_revision_history` (1 row), `bom_revision_history_lines` (0 rows).
+- **Proposed corrections (awaiting user approval before any DB change):**
+  1. Split `inward_item_details` and `inward_history` into separate Material Inward and PCB Inward child/history tables (preserving all rows & FKs).
+  2. Split `rejected_material_history` into separate `rejected_material_history` and `rejected_pcb_history` tables.
+  3. Archive/deprecate (or keep read-only) the 8 zero-row storage-location / adjustment / transfer tables only after confirming no legacy reporting depends on them.
+  4. Keep `qc_reports` + `documents` as the single active QC table set; leave legacy `qc_inspection*` tables read-only for history.
+  5. Keep `bom_masters` intact as FK parent of `bom_revisions`, and keep `units_of_measure` read-only for historical records.
+  6. Keep `components`, `suppliers`, `customers`, `pcb_models`, `pcb_versions`, `users`, `documents`, `activity_logs`, and `schema_migrations` as shared master/system tables.
+  7. Retain `material_inward`, `inventory_batches`, `stock_movements`, `material_outward`, `material_issue_items`, `outward_allocations`, `material_issue_batch_history`, `production_orders`, `production_order_items`, `production_order_history`, `device_serial_number_register`, `device_serial_history`, `device_component_batch_usage`, `pcb_inward_register`, `finished_pcb_batches`, `finished_pcb_stock_movements`, `pcb_serial_numbers`, `pcb_dispatch_register`, `pcb_dispatch_items`, `dispatch_serial_number_details`, `pcb_dispatch_returns`, `pcb_dispatch_return_serials`, and `pcb_dispatch_history` cleanly mapped to their owning modules.
+
+## Role Permissions Update, Admin Password Management & Settings Removal - 2026-12-29
+
+### Implemented
+1. **Employee Operational Permissions:**
+   - Granted employees the same operational permissions as Admin across all operational modules:
+     - `bom/import.php`: removed `require_admin()` (retains `require_login()`).
+     - `bom/index.php`, `components/index.php`, `suppliers/index.php`, `pcb_versions/index.php`, `inventory/index.php`, `manufacturing/index.php`, `manufacturing/material_disposition.php`, `reports/index.php`: enabled operational access (`$isAdmin = true`).
+   - All existing operational modules (`customers/index.php`, `material_inward/index.php`, `pcb_inward/index.php`, `material_outward/index.php`, `dispatch/index.php`, `manufacturing/material_issue.php`, `quality_control/documents.php`, `traceability/index.php`, etc.) already allow authenticated Admin and Employee users.
+2. **Admin-Only Permissions (preserved & enforced server-side):**
+   - `users/index.php` (`require_admin()`): User Management, including Admin self-password change (verifies current password, min 6 chars) and Employee password reset/creation (min 6 chars).
+   - `activity_logs/index.php` (`require_admin()`): Activity Logs.
+   - `database/migrate.php` (`require_admin()`): Database Migrations (fixed active nav key from `'settings'` to `'database_migrations'`).
+   - `db_test.php` (`require_admin()`): internal DB diagnostic.
+3. **Settings Module Removal:**
+   - Removed the `Settings` link from `$sections['SYSTEM']` in `includes/layout.php` (hidden for both Admin and Employee).
+   - Replaced `coming-soon.php` with an immediate `HTTP 404` response (`Page not found.`) so Settings cannot be accessed via direct URL by either role.
+   - No database tables, existing records, or internal configuration files were deleted or modified.
+
+### Files changed
+- `includes/layout.php`
+- `coming-soon.php`
+- `bom/import.php`
+- `bom/index.php`
+- `components/index.php`
+- `suppliers/index.php`
+- `pcb_versions/index.php`
+- `inventory/index.php`
+- `manufacturing/index.php`
+- `manufacturing/material_disposition.php`
+- `reports/index.php`
+- `database/migrate.php`
+- `users/index.php` *(password management from prior step)*
+- `PROJECT_STATUS.md`
+
+### Verified test results
+- `php -l` passed with zero syntax errors on all 12 modified PHP files.
+- Access matrix passed **18 / 18**:
+  - Employee gets `HTTP 200` with full add/edit/import controls on `components/index.php`, `suppliers/index.php`, `pcb_versions/index.php`, `bom/import.php`, `bom/index.php`, `inventory/index.php?tab=pcb`, `manufacturing/index.php`, `manufacturing/material_disposition.php`, `reports/index.php`, and `traceability/index.php`.
+  - Employee gets `HTTP 403` on `users/index.php`, `activity_logs/index.php`, and `database/migrate.php`.
+  - Admin gets `HTTP 200` on `users/index.php`, `activity_logs/index.php`, and `database/migrate.php`.
+  - Both Admin and Employee get `HTTP 404` on `coming-soon.php?module=settings`, and no `coming-soon.php?module=settings` link appears in any rendered page.
+- Live XAMPP Apache verified `http://localhost/pcb_management/coming-soon.php?module=settings` returns `HTTP 404`.
+- No database tables, stock calculations, or existing records were altered.
+
 ## Complete End-to-End System Audit & Verification - 2026-12-28
 
 ### Test coverage executed
